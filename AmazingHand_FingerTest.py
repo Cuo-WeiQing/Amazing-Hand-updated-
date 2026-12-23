@@ -11,7 +11,7 @@ MiddlePos_2 = 0 #Middle position for servo ID_2
 
 
 c = Scs0009PyController(
-        serial_port="COM9",
+        serial_port="COM7",
         baudrate=1000000,
         timeout=0.5,
     )

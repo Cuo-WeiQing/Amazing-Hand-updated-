@@ -1,12 +1,14 @@
 import cv2
 import time
+import os
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 from cvzone.HandTrackingModule import HandDetector
 from rustypot import Scs0009PyController
 
 
 class HandGestureControlGUI:
-    def __init__(self, serial_port="COM9", baudrate=1000000):
+    def __init__(self, serial_port="COM7", baudrate=1000000):
         """
         带GUI的手势控制器（v2 — 含防抖/限幅/同步写入/安全闭环）
         """
@@ -32,6 +34,7 @@ class HandGestureControlGUI:
         # ── 改进1: 运动平滑（增量式限幅） ──
         self.last_command_angles = {}   # servo_id → 上一次实际下发的角度(度)
         self.max_delta = 5              # 每帧最大角度变化量(度)
+        self.target_action = None       # 当前目标动作（用于每帧平滑逼近目标）
 
         # ── 改进2: 手势防抖（帧间一致性投票） ──
         self.gesture_vote_count = 0
@@ -46,14 +49,20 @@ class HandGestureControlGUI:
         self.last_safety_check_time = 0
         self.safety_check_interval = 0.2   # 安全检查间隔(秒)，避免频繁读串口
 
-        # GUI颜色
+        # GUI 现代深色配色 (BGR)
         self.colors = {
-            "primary": (0, 255, 0),      # 绿色
-            "secondary": (255, 165, 0),  # 橙色
-            "warning": (0, 0, 255),      # 红色
-            "info": (255, 255, 255),     # 白色
-            "bg": (40, 40, 40)           # 深灰色背景
+            "primary": (140, 230, 80),     # 翡翠绿
+            "secondary": (255, 200, 70),   # 天青蓝
+            "accent": (0, 190, 255),       # 琥珀橙
+            "warning": (90, 90, 255),      # 珊瑚红
+            "info": (245, 245, 245),       # 柔白
+            "muted": (170, 175, 185),      # 次要灰
+            "bg": (28, 30, 36),            # 深灰卡片底色
+            "border": (65, 72, 86),        # 卡片细边框
         }
+
+        # 中文字体缓存（解决 OpenCV putText 中文显示问号的问题）
+        self.fonts = self._load_chinese_fonts()
 
         # 手指名称
         self.finger_names = ["大拇指", "食指", "中指", "无名指", "小指"]
@@ -91,6 +100,7 @@ class HandGestureControlGUI:
                     self.last_command_angles[servo_id] = 0.0
 
             # 移动到初始张开位置
+            self.target_action = "open"
             self.move_to_position("open")
 
         except Exception as e:
@@ -202,6 +212,7 @@ class HandGestureControlGUI:
         target_angles_deg = {}
 
         # ── 第一遍：计算目标角度 + 增量限幅 ──
+        needs_move = False
         for servo_id in range(1, 9):
             raw_target = middle_positions[servo_id] + offsets[servo_id]
             # 硬限位保护 ±90°
@@ -213,7 +224,13 @@ class HandGestureControlGUI:
             if abs(delta) > self.max_delta:
                 raw_target = prev_angle + (self.max_delta if delta > 0 else -self.max_delta)
 
+            if abs(raw_target - prev_angle) > 0.1 or servo_id not in self.last_command_angles:
+                needs_move = True
+
             target_angles_deg[servo_id] = raw_target
+
+        if not needs_move:
+            return
 
         try:
             # ── 第二遍：下发指令 ──
@@ -225,10 +242,9 @@ class HandGestureControlGUI:
             ids = list(range(1, 9))
             rad_values = [np.deg2rad(target_angles_deg[i]) for i in ids]
 
-            # 优先使用批量同步写入，失败则逐个写入
+            # 优先使用 rustypot 原生弧度批量同步写入（避免手动 4096 换算与 SCS0009 0-1023 不匹配）
             try:
-                raw_values = [self._angle_rad_to_raw(r) for r in rad_values]
-                self.hand_controller.sync_write_raw_goal_position(ids, raw_values)
+                self.hand_controller.sync_write_goal_position(ids, rad_values)
             except (AttributeError, Exception):
                 for servo_id in range(1, 9):
                     self.hand_controller.write_goal_position(
@@ -245,6 +261,22 @@ class HandGestureControlGUI:
     # ═══════════════════════════════════════════════════════════════
     # 改进2: 手势防抖 — 帧间一致性投票
     # ═══════════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _is_thumb_up(lm_list):
+        """
+        基于几何距离判断大拇指是否伸直（不依赖左右手标签，不受镜像翻转影响）。
+        比较拇指指尖(4)与指节(3)到小指根部(17)的距离：
+        伸直时指尖显著远离小指根部，弯曲内收时指尖靠近小指根部。
+        """
+        if not lm_list or len(lm_list) < 18:
+            return 0
+        tip = np.array(lm_list[4][:2], dtype=np.float32)
+        ip = np.array(lm_list[3][:2], dtype=np.float32)
+        pinky_mcp = np.array(lm_list[17][:2], dtype=np.float32)
+        dist_tip = np.linalg.norm(tip - pinky_mcp)
+        dist_ip = np.linalg.norm(ip - pinky_mcp)
+        return 1 if dist_tip > dist_ip * 1.12 else 0
 
     @staticmethod
     def _classify_gesture(fingers):
@@ -306,7 +338,7 @@ class HandGestureControlGUI:
             self.gesture_vote_count = 1
             self.last_voted_gesture = new_gesture
 
-        # 达到阈值 → 确认手势，执行动作
+        # 达到阈值 → 确认手势，切换目标动作（后续每帧平滑逼近）
         if self.gesture_vote_count >= self.gesture_vote_threshold:
             if new_gesture != self.current_gesture:
                 self.current_gesture = new_gesture
@@ -314,6 +346,7 @@ class HandGestureControlGUI:
 
                 action = self._gesture_to_action(new_gesture)
                 if action:
+                    self.target_action = action
                     self.move_to_position(action)
 
     # ═══════════════════════════════════════════════════════════════
@@ -385,117 +418,202 @@ class HandGestureControlGUI:
             print(f"紧急停止异常: {e}")
 
     # ═══════════════════════════════════════════════════════════════
-    # GUI 绘制（保持不变）
+    # GUI 绘制（现代深色半透明 HUD + Pillow 中文渲染）
     # ═══════════════════════════════════════════════════════════════
 
-    def draw_info_panel(self, frame):
-        """绘制信息面板"""
+    @staticmethod
+    def _load_chinese_fonts():
+        """加载 Windows 系统自带中文字体，避免 cv2.putText 出现问号"""
+        candidates_regular = [
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\Deng.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+        ]
+        candidates_bold = [
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\Dengb.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ]
+
+        reg_path = next((p for p in candidates_regular if os.path.exists(p)), None)
+        bold_path = next((p for p in candidates_bold if os.path.exists(p)), reg_path)
+
+        def make_font(path, size):
+            if path:
+                try:
+                    return ImageFont.truetype(path, size)
+                except Exception:
+                    pass
+            return ImageFont.load_default()
+
+        return {
+            "title": make_font(bold_path, 26),
+            "h2": make_font(bold_path, 19),
+            "body": make_font(reg_path, 17),
+            "small": make_font(reg_path, 14),
+            "badge": make_font(bold_path, 15),
+        }
+
+    @staticmethod
+    def _bgr_to_rgb(color):
+        return (color[2], color[1], color[0])
+
+    @staticmethod
+    def _draw_panel(frame, x1, y1, x2, y2, bg_color, border_color=None, alpha=0.72):
+        """绘制带半透明效果和细边框的矩形卡片"""
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), bg_color, -1)
+        cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
+        if border_color is not None:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), border_color, 1, cv2.LINE_AA)
+
+    def render_hud(self, frame, fingers, fps):
+        """单次 PIL 转换绘制全部中文 HUD，兼顾清晰度与流畅度"""
         height, width = frame.shape[:2]
 
-        overlay = frame.copy()
-        panel_height = 150
+        # ── 1. 先用 OpenCV 画所有半透明底板、进度条、指示灯 ──
+        # 顶部信息条
+        bar_h = 108
+        self._draw_panel(frame, 0, 0, width, bar_h, self.colors["bg"], None, alpha=0.78)
+        cv2.line(frame, (0, bar_h), (width, bar_h), self.colors["border"], 1)
+        # 顶部细强调线
+        accent_line = self.colors["warning"] if self.safety_triggered else self.colors["secondary"]
+        cv2.line(frame, (0, 0), (width, 0), accent_line, 3)
 
-        cv2.rectangle(overlay, (0, 0), (width, panel_height), self.colors["bg"], -1)
-        frame = cv2.addWeighted(overlay, 0.7, frame, 0.3, 0)
+        # 防抖投票进度条（分格绘制，清晰直观）
+        vote_x, vote_y = 24, 74
+        seg_w, seg_h, seg_gap = 38, 12, 6
+        for i in range(self.gesture_vote_threshold):
+            sx = vote_x + 86 + i * (seg_w + seg_gap)
+            filled = i < self.gesture_vote_count
+            color = self.colors["primary"] if filled else (58, 63, 74)
+            cv2.rectangle(frame, (sx, vote_y), (sx + seg_w, vote_y + seg_h), color, -1)
+            cv2.rectangle(frame, (sx, vote_y), (sx + seg_w, vote_y + seg_h), self.colors["border"], 1)
 
-        cv2.putText(frame, "手势控制机械手系统",
-                    (20, 40), cv2.FONT_HERSHEY_DUPLEX, 1.2, self.colors["primary"], 2)
-
-        cv2.putText(frame, f"当前手势: {self.current_gesture}",
-                    (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, self.colors["secondary"], 2)
-
-        cv2.putText(frame, f"伸直手指: {self.finger_count}",
-                    (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.8, self.colors["info"], 2)
-
-        # 帧间投票进度
-        vote_bar = "█" * self.gesture_vote_count + "░" * (self.gesture_vote_threshold - self.gesture_vote_count)
-        cv2.putText(frame, f"防抖投票: [{vote_bar}] {self.gesture_vote_count}/{self.gesture_vote_threshold}",
-                    (20, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.55, self.colors["secondary"], 1)
-
-        # 安全状态
+        # 右上角状态胶囊
+        badge_w, badge_h = 186, 36
+        bx1, by1 = width - badge_w - 24, 20
+        bx2, by2 = width - 24, 20 + badge_h
         if self.safety_triggered:
-            cv2.putText(frame, "!! 紧急停止 !!", (width - 300, 80),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 3)
+            badge_border = self.colors["warning"]
+            badge_dot = self.colors["warning"]
+            status_text = "紧急停止 (已卸力)"
+        elif self.hand_controller:
+            badge_border = self.colors["primary"]
+            badge_dot = self.colors["primary"]
+            status_text = "机械手已连接"
         else:
-            status_color = self.colors["primary"] if self.hand_controller else self.colors["warning"]
-            status_text = "机械手: 已连接" if self.hand_controller else "机械手: 未连接"
-            cv2.putText(frame, status_text, (width - 300, 80),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
+            badge_border = self.colors["accent"]
+            badge_dot = self.colors["accent"]
+            status_text = "仅视觉模式"
+        cv2.rectangle(frame, (bx1, by1), (bx2, by2), (42, 46, 56), -1)
+        cv2.rectangle(frame, (bx1, by1), (bx2, by2), badge_border, 1, cv2.LINE_AA)
+        cv2.circle(frame, (bx1 + 18, (by1 + by2) // 2), 6, badge_dot, -1, cv2.LINE_AA)
 
-        cv2.putText(frame, "按 'Q' 退出  按 'R' 解除安全锁",
-                    (width - 350, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.55, self.colors["warning"], 1)
+        # 右侧手指状态卡片
+        if fingers is not None:
+            fx1, fy1 = width - 236, 130
+            fx2, fy2 = width - 20, 130 + 210
+            self._draw_panel(frame, fx1, fy1, fx2, fy2, self.colors["bg"], self.colors["border"], alpha=0.76)
+            cv2.line(frame, (fx1 + 14, fy1 + 42), (fx2 - 14, fy1 + 42), self.colors["border"], 1)
 
+            for i in range(len(self.finger_names)):
+                y_row = fy1 + 60 + i * 29
+                active = i < len(fingers) and fingers[i] == 1
+                dot_color = self.colors["primary"] if active else (75, 80, 92)
+                # 状态条 + 圆点
+                cv2.rectangle(frame, (fx2 - 86, y_row + 2), (fx2 - 22, y_row + 14), (48, 52, 62), -1)
+                if active:
+                    cv2.rectangle(frame, (fx2 - 86, y_row + 2), (fx2 - 22, y_row + 14), dot_color, -1)
+                cv2.circle(frame, (fx1 + 22, y_row + 8), 5, dot_color, -1, cv2.LINE_AA)
+
+        # 左下角手势与快捷键卡片
+        gx1, gy1 = 20, height - 205
+        gx2, gy2 = 305, height - 20
+        self._draw_panel(frame, gx1, gy1, gx2, gy2, self.colors["bg"], self.colors["border"], alpha=0.76)
+        cv2.line(frame, (gx1 + 14, gy1 + 40), (gx2 - 14, gy1 + 40), self.colors["border"], 1)
+
+        # 右下角 FPS 胶囊
+        fps_x1, fps_y1 = width - 118, height - 52
+        fps_x2, fps_y2 = width - 20, height - 20
+        self._draw_panel(frame, fps_x1, fps_y1, fps_x2, fps_y2, self.colors["bg"], self.colors["border"], alpha=0.78)
+
+        # ── 2. 一次性转 PIL 绘制所有清晰中文 ──
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+        draw = ImageDraw.Draw(img)
+
+        c_primary = self._bgr_to_rgb(self.colors["primary"])
+        c_secondary = self._bgr_to_rgb(self.colors["secondary"])
+        c_accent = self._bgr_to_rgb(self.colors["accent"])
+        c_warning = self._bgr_to_rgb(self.colors["warning"])
+        c_info = self._bgr_to_rgb(self.colors["info"])
+        c_muted = self._bgr_to_rgb(self.colors["muted"])
+
+        # 顶部标题与状态
+        draw.text((24, 16), "AmazingHand 手势控制系统", font=self.fonts["title"], fill=c_info)
+        draw.text((24, 49), f"当前手势：", font=self.fonts["body"], fill=c_muted)
+        draw.text((108, 49), f"{self.current_gesture}", font=self.fonts["h2"], fill=c_secondary)
+        draw.text((260, 49), f"伸直手指：{self.finger_count} / 5", font=self.fonts["body"], fill=c_info)
+        draw.text((24, 70), "防抖确认：", font=self.fonts["small"], fill=c_muted)
+        vote_text_x = vote_x + 86 + self.gesture_vote_threshold * (seg_w + seg_gap) + 8
+        draw.text(
+            (vote_text_x, 70),
+            f"{self.gesture_vote_count}/{self.gesture_vote_threshold}",
+            font=self.fonts["small"],
+            fill=c_primary if self.gesture_vote_count >= self.gesture_vote_threshold else c_muted,
+        )
+
+        # 右上角状态文字与提示
+        badge_text_color = c_warning if self.safety_triggered else (c_primary if self.hand_controller else c_accent)
+        draw.text((bx1 + 32, by1 + 8), status_text, font=self.fonts["badge"], fill=badge_text_color)
+        draw.text((width - 270, 68), "Q 退出   |   R 解除急停", font=self.fonts["small"], fill=c_muted)
+
+        # 右侧手指状态文字
+        if fingers is not None:
+            draw.text((fx1 + 16, fy1 + 12), "手指检测状态", font=self.fonts["h2"], fill=c_secondary)
+            for i, finger_name in enumerate(self.finger_names):
+                y_row = fy1 + 56 + i * 29
+                active = i < len(fingers) and fingers[i] == 1
+                draw.text((fx1 + 36, y_row), finger_name, font=self.fonts["body"], fill=c_info)
+                draw.text(
+                    (fx1 + 98, y_row + 1),
+                    "伸直" if active else "弯曲",
+                    font=self.fonts["small"],
+                    fill=c_primary if active else c_muted,
+                )
+
+        # 左下角手势与快捷键
+        draw.text((gx1 + 16, gy1 + 10), "手势与手动按键", font=self.fonts["h2"], fill=c_secondary)
+        guide_items = [
+            ("F", "握拳", "机械手握拳"),
+            ("O", "张开手", "机械手张开"),
+            ("P", "食指指向", "食指伸直"),
+            ("V", "胜利手势", "比出 V 字"),
+            ("-", "点赞", "竖起大拇指"),
+        ]
+        for i, (key_label, gesture_label, desc) in enumerate(guide_items):
+            y_row = gy1 + 50 + i * 26
+            draw.text((gx1 + 18, y_row), f"[{key_label}]", font=self.fonts["small"], fill=c_accent)
+            draw.text((gx1 + 54, y_row), gesture_label, font=self.fonts["small"], fill=c_info)
+            draw.text((gx1 + 148, y_row), f"→  {desc}", font=self.fonts["small"], fill=c_primary)
+
+        # 右下角 FPS
+        draw.text((fps_x1 + 18, fps_y1 + 6), f"FPS: {fps}", font=self.fonts["body"], fill=c_secondary)
+
+        return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+
+    def draw_info_panel(self, frame):
+        """兼容保留"""
         return frame
 
     def draw_finger_status(self, frame, fingers):
-        """绘制手指状态详细显示"""
-        height, width = frame.shape[:2]
-
-        panel_x = width - 250
-        panel_y = 200
-
-        cv2.rectangle(frame, (panel_x - 10, panel_y - 30), (panel_x + 230, panel_y + 180),
-                      self.colors["bg"], -1)
-        cv2.rectangle(frame, (panel_x - 10, panel_y - 30), (panel_x + 230, panel_y + 180),
-                      self.colors["primary"], 2)
-
-        cv2.putText(frame, "手指状态", (panel_x, panel_y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, self.colors["primary"], 2)
-
-        for i, finger_name in enumerate(self.finger_names):
-            y_pos = panel_y + 30 + (i * 25)
-
-            cv2.putText(frame, finger_name, (panel_x, y_pos),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.colors["info"], 1)
-
-            status_text = "伸直" if i < len(fingers) and fingers[i] == 1 else "弯曲"
-            status_color = (
-                self.colors["primary"] if i < len(fingers) and fingers[i] == 1
-                else self.colors["warning"]
-            )
-
-            cv2.putText(frame, status_text, (panel_x + 100, y_pos),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 1)
-
-            icon_x = panel_x + 180
-            if i < len(fingers):
-                if fingers[i] == 1:
-                    cv2.circle(frame, (icon_x, y_pos - 5), 8, (0, 255, 0), -1)
-                else:
-                    cv2.circle(frame, (icon_x, y_pos - 5), 8, (0, 0, 255), -1)
-
+        """兼容保留"""
         return frame
 
     def draw_gesture_guide(self, frame):
-        """绘制手势操作指南"""
-        height, width = frame.shape[:2]
-
-        panel_x = 20
-        panel_y = height - 220
-
-        cv2.rectangle(frame, (panel_x - 10, panel_y - 10), (panel_x + 350, panel_y + 200),
-                      self.colors["bg"], -1)
-        cv2.rectangle(frame, (panel_x - 10, panel_y - 10), (panel_x + 350, panel_y + 200),
-                      self.colors["secondary"], 2)
-
-        cv2.putText(frame, "手势操作指南", (panel_x, panel_y + 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, self.colors["secondary"], 2)
-
-        gestures_info = [
-            ("✊ 握拳", "机械手握拳"),
-            ("🖐 张开手", "机械手张开"),
-            ("☝ 食指伸直", "机械手食指指向"),
-            ("✌ 胜利手势", "机械手做出V字"),
-            ("👍 大拇指", "机械手点赞")
-        ]
-
-        for i, (gesture, action) in enumerate(gestures_info):
-            y_pos = panel_y + 50 + (i * 30)
-            cv2.putText(frame, gesture, (panel_x, y_pos),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.colors["info"], 1)
-            cv2.putText(frame, f"→ {action}", (panel_x + 120, y_pos),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.colors["primary"], 1)
-
+        """兼容保留"""
         return frame
 
     def get_finger_status(self):
@@ -582,6 +700,7 @@ class HandGestureControlGUI:
             # MediaPipe 手部检测
             hands, frame = self.detector.findHands(frame, draw=True)
 
+            detected_fingers = None
             if hands:
                 if not hand_was_detected:
                     hand_was_detected = True
@@ -589,8 +708,11 @@ class HandGestureControlGUI:
                 hand = hands[0]
                 lmList = hand["lmList"]
 
-                # cvzone 内置手指状态（基于关键点几何关系）
+                # cvzone 内置手指状态，大拇指改用镜像无关的几何距离判断
                 fingers = self.detector.fingersUp(hand)
+                if fingers and lmList:
+                    fingers[0] = self._is_thumb_up(lmList)
+                detected_fingers = fingers
 
                 # 手势识别 + 防抖投票 + 动作触发
                 self.process_gesture(fingers)
@@ -614,9 +736,6 @@ class HandGestureControlGUI:
                         x, y = int(point[0]), int(point[1])
                         cv2.circle(frame, (x, y), 6, (0, 255, 255), -1)
                         cv2.circle(frame, (x, y), 8, (255, 0, 0), 2)
-
-                frame = self.draw_finger_status(frame, fingers)
-
             else:
                 if hand_was_detected:
                     hand_was_detected = False
@@ -626,20 +745,18 @@ class HandGestureControlGUI:
                 self.gesture_vote_count = 0
                 self.last_voted_gesture = None
 
+            # 若当前有目标动作，每帧继续平滑逼近（解决 max_delta=5° 只动一步就停的问题）
+            if self.target_action and not self.safety_triggered:
+                self.move_to_position(self.target_action)
+
             # 安全闭环检查（时间戳节流，不阻塞）
             self._check_safety()
 
-            # GUI 叠加层
-            frame = self.draw_info_panel(frame)
-            frame = self.draw_gesture_guide(frame)
+            # 统一绘制现代深色中文 HUD
+            frame = self.render_hud(frame, detected_fingers, fps)
 
-            # FPS 显示
-            cv2.putText(frame, f"FPS: {fps}",
-                        (self.camera_width - 100, self.camera_height - 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, self.colors["secondary"], 2)
-
-            # 图像显示
-            cv2.imshow("手势控制机械手系统 v2", frame)
+            # 图像显示（窗口标题用英文避免 Windows OpenCV 标题乱码）
+            cv2.imshow("AmazingHand Gesture Control v2", frame)
 
             # 按键处理
             key = cv2.waitKey(1) & 0xFF
@@ -660,15 +777,19 @@ class HandGestureControlGUI:
                     except Exception as e:
                         print(f"重新启用舵机失败: {e}")
             elif key == ord('o') or key == ord('O'):
+                self.target_action = "open"
                 self.move_to_position("open")
                 self.current_gesture = "张开手(手动)"
             elif key == ord('f') or key == ord('F'):
+                self.target_action = "fist"
                 self.move_to_position("fist")
                 self.current_gesture = "握拳(手动)"
             elif key == ord('v') or key == ord('V'):
+                self.target_action = "victory"
                 self.move_to_position("victory")
                 self.current_gesture = "胜利手势(手动)"
             elif key == ord('p') or key == ord('P'):
+                self.target_action = "point"
                 self.move_to_position("point")
                 self.current_gesture = "食指指向(手动)"
 
@@ -726,7 +847,7 @@ def main():
         return
 
     try:
-        controller = HandGestureControlGUI(serial_port="COM9")
+        controller = HandGestureControlGUI(serial_port="COM7")
         controller.run()
 
     except KeyboardInterrupt:

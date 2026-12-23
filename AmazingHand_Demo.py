@@ -15,7 +15,7 @@ CloseSpeed = 3
 MiddlePos = [3, 0, -5, -8, -2, 5, -12, 0] # replace values by your calibration results
 
 c = Scs0009PyController(
-        serial_port="COM9",
+        serial_port="COM7",
         baudrate=1000000,
         timeout=0.5,
     )

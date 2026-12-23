@@ -6,12 +6,12 @@ from rustypot import Scs0009PyController
 
 
 class SimpleHandGestureController:
-    def __init__(self, serial_port="COM9", baudrate=1000000):
+    def __init__(self, serial_port="com7", baudrate=1000000):
         """
         简化版手势控制器 v2 — 含非阻塞/防抖/限幅/同步写入/安全闭环
         """
         print("正在初始化简化版手势控制器 v2...")
-
+        self.target_gesture = None
         # ── 机械手控制器 ──
         try:
             self.hand_controller = Scs0009PyController(
@@ -37,6 +37,7 @@ class SimpleHandGestureController:
             raise
 
         # ── 动作状态（非阻塞） ──
+        self.target_gesture = None
         self.last_gesture = None
         self.gesture_cooldown = 0.5              # 手势冷却时间(秒)
         self.last_gesture_time = time.time()
@@ -114,6 +115,7 @@ class SimpleHandGestureController:
             "like":    {1: 60,  2: -60, 3: 60,  4: -60, 5: 60,  6: -60, 7: -30, 8: 30},
             "ok":      {1: 15,  2: 30,  3: 60,  4: -60, 5: 60,  6: -60, 7: 0,   8: -45},
             "scissors":{1: -30, 2: 30,  3: -30, 4: 30,  5: 60,  6: -60, 7: 60,  8: -60},
+            "point":   {1: -20, 2: 40,  3: 60,  4: -60, 5: 60,  6: -60, 7: 60,  8: -60},
         }
 
         if gesture_name not in gesture_angles:
@@ -148,24 +150,18 @@ class SimpleHandGestureController:
         """
         current_time = time.time()
 
-        # 冷却检查（基于时间戳，非阻塞）
-        if current_time - self.last_gesture_time < self.gesture_cooldown:
-            return
-
-        if gesture_name == self.last_gesture:
-            return
 
         if self.safety_triggered:
             print("⚠️ 安全锁已触发，忽略移动指令")
             return
 
-        print(f"执行手势: {gesture_name}")
-        self.last_gesture = gesture_name
-        self.last_gesture_time = current_time
-
+        
+        
         # 计算限幅后的目标角度
         angles = self.calculate_finger_angles(gesture_name)
-
+        if all(abs(angles[i] - self.last_command_angles.get(i, 0)) < 0.1 for i in range(1, 9)):
+            return
+        
         try:
             # 批量设置速度
             for servo_id in range(1, 9):
@@ -176,8 +172,7 @@ class SimpleHandGestureController:
             rad_values = [np.deg2rad(angles[i]) for i in ids]
 
             try:
-                raw_values = [self._angle_rad_to_raw(r) for r in rad_values]
-                self.hand_controller.sync_write_raw_goal_position(ids, raw_values)
+                self.hand_controller.sync_write_goal_position(ids, rad_values)
             except (AttributeError, Exception):
                 for servo_id in range(1, 9):
                     self.hand_controller.write_goal_position(
@@ -205,11 +200,12 @@ class SimpleHandGestureController:
         fingers = []
 
         # 拇指：基于 x 坐标（水平方向判断）
-        if lmList[tipIds[0]][0] > lmList[tipIds[0] - 1][0]:
-            fingers.append(1)
-        else:
-            fingers.append(0)
-
+        tip = np.array(lmList[4][:2], dtype=np.float32)
+        ip = np.array(lmList[3][:2], dtype=np.float32)
+        pinky_mcp = np.array(lmList[17][:2], dtype=np.float32)
+        dist_tip = np.linalg.norm(tip - pinky_mcp)
+        dist_ip = np.linalg.norm(ip - pinky_mcp)
+        fingers.append(1 if dist_tip > dist_ip * 1.12 else 0)
         # 其余四指：基于 y 坐标（垂直方向判断）
         for id in range(1, 5):
             if lmList[tipIds[id]][1] < lmList[tipIds[id] - 2][1]:
@@ -256,9 +252,11 @@ class SimpleHandGestureController:
 
         若 |目标角度 − 实际角度| > 30° 且持续超过 1 秒 → 紧急停机
         """
+        if self.target_gesture is not None:
+             self.move_hand_to_gesture(self.target_gesture)
         if self.hand_controller is None or self.safety_triggered:
             return
-
+        
         current_time = time.time()
         if current_time - self.last_safety_check_time < self.safety_check_interval:
             return
@@ -375,8 +373,14 @@ class SimpleHandGestureController:
 
                 # 投票通过 → 触发动作（非阻塞）
                 if self.gesture_vote_count >= self.gesture_vote_threshold:
+                
                     if gesture_name != self.last_gesture:
-                        self.move_hand_to_gesture(gesture_name)
+                        self.last_gesture = gesture_name       
+                        self.target_gesture = gesture_name     
+
+
+                
+                print(f"执行手势: {gesture_name}")
 
                 # HUD 信息
                 vote_bar = "█" * self.gesture_vote_count + "░" * (self.gesture_vote_threshold - self.gesture_vote_count)
@@ -397,6 +401,8 @@ class SimpleHandGestureController:
                 cv2.putText(img, 'No hand detected', (10, 50),
                             cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
 
+            if self.target_gesture and not self.safety_triggered:
+                self.move_hand_to_gesture(self.target_gesture)
             # 安全闭环检查
             self._check_safety()
 
@@ -467,7 +473,7 @@ def main():
         return
 
     try:
-        controller = SimpleHandGestureController(serial_port="COM9")
+        controller = SimpleHandGestureController(serial_port="com7")
         controller.run()
 
     except KeyboardInterrupt:
